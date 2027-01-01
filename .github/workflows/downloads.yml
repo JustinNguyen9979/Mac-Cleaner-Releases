@@ -1,0 +1,48 @@
+name: Cập nhật bảng tải Mac Cleaner
+
+on:
+  repository_dispatch:
+    types: [mac-cleaner-dmg-published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: download-links
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cập nhật README từ các DMG đã phát hành
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/contents/README.md?ref=main" > source.json
+          jq -er .content source.json | base64 -d > README.md
+          cp README.md original.md
+          # Đọc lại cả hai kiến trúc để xử lý thông báo trùng hoặc đến sai thứ tự.
+          gh api --paginate --slurp "$api/releases?per_page=100" > releases.json
+          for arch in arm64 x86_64; do
+            tag=$(jq -er --arg arch "$arch" '
+              [ .[][] | select(.draft == false and .prerelease == false)
+                | .tag_name as $tag
+                | select($tag | test("^v[0-9]{2}[.][0-9]{2}[.][0-9]{2}(-[1-9][0-9]*)?\\z"))
+                | select(any(.assets[]; .name == ("Mac-Cleaner-" + $tag + "-" + $arch + ".dmg")
+                    and .state == "uploaded" and .size > 0))
+                | $tag ] | max_by(.[1:] | split("-") | [.[0], (.[1] // "0" | tonumber)]) // empty
+            ' releases.json) || { echo "Không tìm được bản tải cho $arch"; exit 1; }
+            # Chỉ thay số phiên bản trong dòng có đúng tên DMG, giữ nguyên badge và hướng dẫn.
+            [[ $(grep -Fc -- "-$arch.dmg)" README.md) == 1 ]]
+            sed -i -E "/-$arch[.]dmg[)]/s/v[0-9]{2}[.][0-9]{2}[.][0-9]{2}(-[1-9][0-9]*)?/$tag/g" README.md
+            grep -Fq "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Mac-Cleaner-$tag-$arch.dmg)" README.md
+          done
+          if cmp -s original.md README.md; then exit 0; fi
+          gh api --silent --method PUT "$api/contents/README.md" \
+            -f branch=main -f sha="$(jq -er .sha source.json)" \
+            -f message=$'docs: cập nhật bản tải mới nhất cho từng dòng máy\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>' \
+            -f content="$(base64 -w0 README.md)"
